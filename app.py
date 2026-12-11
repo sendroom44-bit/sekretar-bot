@@ -29,6 +29,7 @@ MAIN_MENU = {
     "inline_keyboard": [
         [{"text": "✉️ Обратная связь", "callback_data": "support"}],
         [{"text": "⭐ Поддержать автора", "callback_data": "donate"}],
+        [{"text": "🌤 Погода", "callback_data": "weather"}],
         [{"text": "ℹ️ О боте", "callback_data": "about"}],
     ]
 }
@@ -315,6 +316,9 @@ async def handle_callback(callback: dict):
     elif data == "donate":
         await set_state(user["id"], "amount")
         await send_text(chat_id, "Введите сумму пожертвования в ⭐ (минимум 5). Например: 25")
+    elif data == "weather":
+        await set_state(user["id"], "weather_city")
+        await send_text(chat_id, "Напишите название города, для которого показать погоду.")
     elif data == "about":
         await send_text(chat_id, "«Секретарь» — бот обратной связи и добровольной поддержки автора. Пожертвование не обязательно и не даёт игровых преимуществ.")
     elif data == "menu":
@@ -391,6 +395,68 @@ async def admin_donations():
         lines.append(f"• {who} — {r['amount']} ⭐ — {when}")
     await send_text(ADMIN_ID, "\n".join(lines))
 
+WEATHER_CODES = {
+    0: "Ясно", 1: "Преимущественно ясно", 2: "Переменная облачность",
+    3: "Пасмурно", 45: "Туман", 48: "Изморозь",
+    51: "Лёгкая морось", 53: "Морось", 55: "Сильная морось",
+    56: "Ледяная морось", 57: "Сильная ледяная морось",
+    61: "Небольшой дождь", 63: "Дождь", 65: "Сильный дождь",
+    66: "Ледяной дождь", 67: "Сильный ледяной дождь",
+    71: "Небольшой снег", 73: "Снег", 75: "Сильный снег",
+    77: "Снежная крупа", 80: "Кратковременный дождь",
+    81: "Ливень", 82: "Сильный ливень", 85: "Снегопад",
+    86: "Сильный снегопад", 95: "Гроза",
+    96: "Гроза с небольшим градом", 99: "Гроза с сильным градом"
+}
+
+async def get_weather(city: str):
+    if HTTP is None:
+        raise RuntimeError("HTTP client is not ready")
+    async with HTTP.get(
+        "https://geocoding-api.open-meteo.com/v1/search",
+        params={"name": city, "count": 1, "language": "ru", "format": "json"}
+    ) as response:
+        geo = await response.json()
+        if response.status != 200:
+            raise RuntimeError("Geocoding service unavailable")
+    places = geo.get("results") or []
+    if not places:
+        return None
+    place = places[0]
+    async with HTTP.get(
+        "https://api.open-meteo.com/v1/forecast",
+        params={
+            "latitude": place["latitude"], "longitude": place["longitude"],
+            "current": "temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m",
+            "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+            "forecast_days": 3, "timezone": "auto"
+        }
+    ) as response:
+        forecast = await response.json()
+        if response.status != 200:
+            raise RuntimeError("Forecast service unavailable")
+    current = forecast.get("current", {})
+    daily = forecast.get("daily", {})
+    place_name = ", ".join(x for x in [place.get("name"), place.get("admin1"), place.get("country")] if x)
+    lines = [
+        f"🌤 Погода: {place_name}",
+        f"Сейчас: {WEATHER_CODES.get(current.get('weather_code'), 'Нет описания')}",
+        f"Температура: {current.get('temperature_2m', '—')} °C",
+        f"Ощущается как: {current.get('apparent_temperature', '—')} °C",
+        f"Влажность: {current.get('relative_humidity_2m', '—')}%",
+        f"Ветер: {current.get('wind_speed_10m', '—')} км/ч",
+        f"Осадки сейчас: {current.get('precipitation', '—')} мм",
+        "",
+        "Прогноз на 3 дня:"
+    ]
+    for i, day in enumerate(daily.get("time", [])):
+        code = daily.get("weather_code", [])[i]
+        high = daily.get("temperature_2m_max", [])[i]
+        low = daily.get("temperature_2m_min", [])[i]
+        rain = daily.get("precipitation_probability_max", [])[i]
+        lines.append(f"{day}: {WEATHER_CODES.get(code, '—')}, {low}…{high} °C, вероятность осадков {rain}%")
+    return "\\n".join(lines)
+
 async def handle_message(message: dict):
     user = message.get("from")
     if not user or message["chat"]["type"] != "private":
@@ -407,6 +473,22 @@ async def handle_message(message: dict):
         await show_menu(user_id)
         return
     state = await get_state(user_id)
+    if state == "weather_city":
+        city = text.strip() if text else ""
+        if not city or len(city) > 100:
+            await send_text(user_id, "Напишите название города текстом.")
+            return
+        await set_state(user_id, "")
+        try:
+            report = await get_weather(city)
+            if report is None:
+                await send_text(user_id, "Не нашёл такой город. Проверьте название и попробуйте снова.")
+            else:
+                await send_text(user_id, report, MAIN_MENU)
+        except Exception:
+            log.exception("Weather lookup failed")
+            await send_text(user_id, "Не удалось получить погоду. Попробуйте чуть позже.", MAIN_MENU)
+        return
     if state == "amount":
         try:
             amount = int(text.strip())
