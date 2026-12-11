@@ -455,7 +455,7 @@ async def get_weather(city: str):
         low = daily.get("temperature_2m_min", [])[i]
         rain = daily.get("precipitation_probability_max", [])[i]
         lines.append(f"{day}: {WEATHER_CODES.get(code, '—')}, {low}…{high} °C, вероятность осадков {rain}%")
-    return "\\n".join(lines)
+    return "\n".join(lines)
 
 async def handle_message(message: dict):
     user = message.get("from")
