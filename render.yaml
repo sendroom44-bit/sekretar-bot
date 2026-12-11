@@ -12,7 +12,5 @@ services:
         sync: false
       - key: ADMIN_ID
         value: "8544629300"
-      - key: DATABASE_URL
-        sync: false
       - key: WEBHOOK_SECRET
         generateValue: true
