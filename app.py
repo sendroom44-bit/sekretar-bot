@@ -8,7 +8,8 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 import aiohttp
-import asyncpg
+import sqlite3
+import re
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 
@@ -17,10 +18,10 @@ log = logging.getLogger("sekretar")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "8544629300"))
-DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+DB_PATH = os.getenv("DB_PATH", "sekretar.sqlite3")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
-DB: asyncpg.Pool | None = None
+DB = None
 HTTP: aiohttp.ClientSession | None = None
 gift_lock = asyncio.Lock()
 
@@ -47,6 +48,70 @@ async def send_text(chat_id: int, text: str, reply_markup: dict | None = None):
     if reply_markup:
         data["reply_markup"] = reply_markup
     return await tg("sendMessage", data)
+
+
+class SQLiteConnection:
+    def __init__(self, connection):
+        self.connection = connection
+
+    @staticmethod
+    def _sql(query):
+        query = query.replace("TIMESTAMPTZ", "TEXT").replace("BIGINT", "INTEGER")
+        query = query.replace("BIGSERIAL PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT")
+        query = query.replace("NOW()", "CURRENT_TIMESTAMP")
+        query = query.replace("GREATEST(", "MAX(")
+        query = re.sub(r"\\s+FOR UPDATE\\b", "", query, flags=re.I)
+        return re.sub(r"\\$(\\d+)", "?", query)
+
+    async def execute(self, query, *args):
+        cur = self.connection.execute(self._sql(query), args)
+        self.connection.commit()
+        return cur
+
+    async def fetchrow(self, query, *args):
+        cur = self.connection.execute(self._sql(query), args)
+        row = cur.fetchone()
+        return dict(row) if row is not None else None
+
+    async def fetch(self, query, *args):
+        cur = self.connection.execute(self._sql(query), args)
+        return [dict(row) for row in cur.fetchall()]
+
+    async def fetchval(self, query, *args):
+        cur = self.connection.execute(self._sql(query), args)
+        row = cur.fetchone()
+        return row[0] if row is not None else None
+
+    def acquire(self):
+        return SQLiteAcquire(self)
+
+
+class SQLiteAcquire:
+    def __init__(self, connection):
+        self.connection = connection
+
+    async def __aenter__(self):
+        return self.connection
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    def transaction(self):
+        return SQLiteTransaction(self.connection.connection)
+
+
+class SQLiteTransaction:
+    def __init__(self, connection):
+        self.connection = connection
+
+    async def __aenter__(self):
+        self.connection.execute("BEGIN")
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        self.connection.commit() if exc_type is None else self.connection.rollback()
+        return False
+
 
 async def init_db():
     await DB.execute("""
@@ -359,13 +424,9 @@ async def handle_message(message: dict):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global DB, HTTP
-    if not DATABASE_URL:
-        raise RuntimeError("DATABASE_URL is not configured")
-    parsed = urlsplit(DATABASE_URL)
-    query = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True)
-             if k not in ("sslmode", "channel_binding")]
-    dsn = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(query), parsed.fragment))
-    DB = await asyncpg.create_pool(dsn, min_size=1, max_size=5, command_timeout=30, ssl="require")
+    connection = sqlite3.connect(DB_PATH, check_same_thread=False)
+    connection.row_factory = sqlite3.Row
+    DB = SQLiteConnection(connection)
     HTTP = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25))
     await init_db()
     if BOT_TOKEN and PUBLIC_URL and WEBHOOK_SECRET:
@@ -379,7 +440,7 @@ async def lifespan(app: FastAPI):
         log.warning("BOT_TOKEN or webhook settings missing; add the secret in Render Environment and redeploy.")
     yield
     await HTTP.close()
-    await DB.close()
+    DB.connection.close()
 
 app = FastAPI(title="Sekretar Bot", lifespan=lifespan)
 
