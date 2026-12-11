@@ -55,9 +55,13 @@ async def init_db():
             first_name TEXT,
             state TEXT NOT NULL DEFAULT '',
             total_donated BIGINT NOT NULL DEFAULT 0,
-            donation_pool BIGINT NOT NULL DEFAULT 0,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
+        CREATE TABLE IF NOT EXISTS bot_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            donation_pool BIGINT NOT NULL DEFAULT 0
+        );
+        INSERT INTO bot_state(id, donation_pool) VALUES(1, 0) ON CONFLICT(id) DO NOTHING;
         CREATE TABLE IF NOT EXISTS donation_intents (
             payload TEXT PRIMARY KEY,
             user_id BIGINT NOT NULL,
@@ -142,10 +146,7 @@ async def create_donation_invoice(user_id: int, amount: int):
 
 async def maybe_send_gift():
     async with gift_lock:
-        row = await DB.fetchrow(
-            "SELECT donation_pool FROM users WHERE user_id=$1 FOR UPDATE", ADMIN_ID
-        )
-        pool = int(row["donation_pool"]) if row else 0
+        pool = int(await DB.fetchval("SELECT donation_pool FROM bot_state WHERE id=1") or 0)
         if pool < 15:
             return
         gifts_result = await tg("getAvailableGifts")
@@ -167,8 +168,8 @@ async def maybe_send_gift():
             "text": "Спасибо всем, кто поддержал автора проекта «Секретарь»!"
         })
         await DB.execute(
-            "UPDATE users SET donation_pool=GREATEST(donation_pool-$2,0) WHERE user_id=$1",
-            ADMIN_ID, int(gift["star_count"])
+            "UPDATE bot_state SET donation_pool=GREATEST(donation_pool-$1,0) WHERE id=1",
+            int(gift["star_count"])
         )
         await DB.execute(
             "INSERT INTO gifts_sent(gift_id,gift_cost,recipient_id) VALUES($1,$2,$3)",
@@ -203,9 +204,12 @@ async def handle_successful_payment(message: dict):
                 return
             await conn.execute("UPDATE donation_intents SET paid=TRUE WHERE payload=$1", payload)
             await conn.execute(
-                """UPDATE users SET total_donated=total_donated+$2,
-                   donation_pool=donation_pool+$2 WHERE user_id=$1""",
+                "UPDATE users SET total_donated=total_donated+$2 WHERE user_id=$1",
                 user["id"], amount
+            )
+            await conn.execute(
+                "UPDATE bot_state SET donation_pool=donation_pool+$1 WHERE id=1",
+                amount
             )
     await send_text(user["id"], f"Спасибо за поддержку! Получено: {amount} ⭐")
     try:
@@ -283,10 +287,10 @@ async def handle_admin_message(message: dict):
 async def admin_stats():
     row = await DB.fetchrow("""
         SELECT COUNT(*) AS users,
-               COALESCE(SUM(total_donated),0) AS donated,
-               COALESCE(SUM(donation_pool),0) AS pool
+               COALESCE(SUM(total_donated),0) AS donated
         FROM users
     """)
+    pool = await DB.fetchval("SELECT donation_pool FROM bot_state WHERE id=1")
     payments = await DB.fetchval("SELECT COUNT(*) FROM payments")
     gifts = await DB.fetchval("SELECT COUNT(*) FROM gifts_sent")
     await send_text(ADMIN_ID,
@@ -411,6 +415,6 @@ async def telegram_webhook(request: Request, path_secret: str, x_telegram_bot_ap
             else:
                 await handle_message(message)
     except Exception:
-        log.exception("Failed to process Telegram update.")
-        # Return 200 to avoid endless retries for malformed or unsupported updates.
+        log.exception("Failed to process Telegram update; asking Telegram to retry.")
+        raise HTTPException(status_code=500, detail="Temporary processing failure")
     return JSONResponse({"ok": True})
