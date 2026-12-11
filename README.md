@@ -11,15 +11,24 @@ Separate Telegram bot for author feedback and voluntary donations in Telegram St
 - Admin-only statistics and recent donation list.
 - Gift automation: after the internal donation pool reaches 15 Stars, the bot checks gifts available to bots and sends the least expensive gift that the pool can fully cover. The actual gift price is deducted from the pool only after Telegram confirms success. If no gift fits, the pool remains unchanged.
 
+## Hosting
+- Render Free hosts the bot web service.
+- Neon Free hosts the separate PostgreSQL database. The free plan currently includes 1 GB per project and 100 compute-hours per month; compute scales to zero after inactivity and resumes on the next connection.
+- No Render PostgreSQL database is created or used. This bot does not use the British Club or PIXEL database.
+
 ## Deploy on Render
-This repository includes a Render Blueprint that provisions a web service and a PostgreSQL database. The Blueprint must be reviewed and approved in Render before resources are created.
+This repository includes a Render Blueprint for the web service only. Review and approve its plan before creating the service.
 
-Set `BOT_TOKEN` in the service Environment settings. Never commit it to GitHub. `ADMIN_ID` is fixed to the administrator's Telegram user ID.
-
-The service uses Telegram webhooks. On startup it registers its webhook using `RENDER_EXTERNAL_URL` and `WEBHOOK_SECRET`.
+1. Create a free PostgreSQL project in Neon.
+2. In Neon, open the Connect dialog and copy the pooled PostgreSQL connection string. Keep it private.
+3. In Render, open the `sekretar-bot` service Environment settings and set:
+   - `BOT_TOKEN`: the bot token from BotFather
+   - `DATABASE_URL`: the Neon connection string
+4. Never commit either secret to GitHub.
+5. The service registers its Telegram webhook at startup using `RENDER_EXTERNAL_URL` and `WEBHOOK_SECRET`.
 
 ## Important
-The free Render PostgreSQL plan is subject to Render's current free-tier limits and expiry policy. Export/backup payment records regularly. For durable long-term operation, move to a paid database plan or another persistent database before the free database expires.
+Neon Free has compute and storage limits. Keep an independent database export/backup because free-tier restore history is limited. Render's free web service may sleep when idle, so the first request after inactivity can take longer.
 
 ## Local run
 1. Install Python 3.11+.
