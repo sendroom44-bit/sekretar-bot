@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import secrets
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
@@ -360,7 +361,11 @@ async def lifespan(app: FastAPI):
     global DB, HTTP
     if not DATABASE_URL:
         raise RuntimeError("DATABASE_URL is not configured")
-    DB = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5, command_timeout=30)
+    parsed = urlsplit(DATABASE_URL)
+    query = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+             if k not in ("sslmode", "channel_binding")]
+    dsn = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(query), parsed.fragment))
+    DB = await asyncpg.create_pool(dsn, min_size=1, max_size=5, command_timeout=30, ssl="require")
     HTTP = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25))
     await init_db()
     if BOT_TOKEN and PUBLIC_URL and WEBHOOK_SECRET:
