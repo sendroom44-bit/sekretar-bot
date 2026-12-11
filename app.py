@@ -60,8 +60,8 @@ class SQLiteConnection:
         query = query.replace("BIGSERIAL PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT")
         query = query.replace("NOW()", "CURRENT_TIMESTAMP")
         query = query.replace("GREATEST(", "MAX(")
-        query = re.sub(r"\\s+FOR UPDATE\\b", "", query, flags=re.I)
-        return re.sub(r"\$(\d+)", "?", query)
+        query = re.sub(r"\s+FOR UPDATE\b", "", query, flags=re.I)
+        return re.sub(r"\$[0-9]+", "?", query)
 
     async def execute(self, query, *args):
         if not args and query.count(";") > 1:
