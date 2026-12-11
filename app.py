@@ -1,0 +1,416 @@
+import asyncio
+import json
+import logging
+import os
+import secrets
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+
+import aiohttp
+import asyncpg
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("sekretar")
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID", "8544629300"))
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
+PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+DB: asyncpg.Pool | None = None
+HTTP: aiohttp.ClientSession | None = None
+gift_lock = asyncio.Lock()
+
+MAIN_MENU = {
+    "inline_keyboard": [
+        [{"text": "✉️ Обратная связь", "callback_data": "support"}],
+        [{"text": "⭐ Поддержать автора", "callback_data": "donate"}],
+        [{"text": "ℹ️ О боте", "callback_data": "about"}],
+    ]
+}
+
+async def tg(method: str, data: dict | None = None):
+    if not BOT_TOKEN or HTTP is None:
+        raise RuntimeError("BOT_TOKEN is not configured")
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+    async with HTTP.post(url, json=data or {}) as response:
+        body = await response.json()
+        if not body.get("ok"):
+            raise RuntimeError(f"Telegram {method}: {body.get('description', 'unknown error')}")
+        return body.get("result")
+
+async def send_text(chat_id: int, text: str, reply_markup: dict | None = None):
+    data = {"chat_id": chat_id, "text": text}
+    if reply_markup:
+        data["reply_markup"] = reply_markup
+    return await tg("sendMessage", data)
+
+async def init_db():
+    await DB.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id BIGINT PRIMARY KEY,
+            username TEXT,
+            first_name TEXT,
+            state TEXT NOT NULL DEFAULT '',
+            total_donated BIGINT NOT NULL DEFAULT 0,
+            donation_pool BIGINT NOT NULL DEFAULT 0,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE TABLE IF NOT EXISTS donation_intents (
+            payload TEXT PRIMARY KEY,
+            user_id BIGINT NOT NULL,
+            amount BIGINT NOT NULL,
+            paid BOOLEAN NOT NULL DEFAULT FALSE,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE TABLE IF NOT EXISTS payments (
+            charge_id TEXT PRIMARY KEY,
+            user_id BIGINT NOT NULL,
+            amount BIGINT NOT NULL,
+            currency TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE TABLE IF NOT EXISTS support_messages (
+            admin_message_id BIGINT PRIMARY KEY,
+            user_id BIGINT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE TABLE IF NOT EXISTS gifts_sent (
+            id BIGSERIAL PRIMARY KEY,
+            gift_id TEXT NOT NULL,
+            gift_cost BIGINT NOT NULL,
+            recipient_id BIGINT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+    """)
+
+async def ensure_user(user: dict):
+    await DB.execute(
+        """INSERT INTO users(user_id, username, first_name)
+           VALUES($1,$2,$3)
+           ON CONFLICT(user_id) DO UPDATE SET username=EXCLUDED.username, first_name=EXCLUDED.first_name""",
+        user["id"], user.get("username"), user.get("first_name", "")
+    )
+
+async def set_state(user_id: int, state: str):
+    await DB.execute("UPDATE users SET state=$2 WHERE user_id=$1", user_id, state)
+
+async def get_state(user_id: int) -> str:
+    row = await DB.fetchrow("SELECT state FROM users WHERE user_id=$1", user_id)
+    return row["state"] if row else ""
+
+async def show_menu(chat_id: int):
+    await send_text(chat_id, "«Секретарь» — связь с автором и добровольная поддержка.\n\nВыберите действие:", MAIN_MENU)
+
+async def forward_support(message: dict):
+    user = message["from"]
+    user_id = user["id"]
+    copied = await tg("copyMessage", {
+        "chat_id": ADMIN_ID,
+        "from_chat_id": user_id,
+        "message_id": message["message_id"]
+    })
+    admin_message_id = copied["message_id"]
+    await DB.execute(
+        "INSERT INTO support_messages(admin_message_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING",
+        admin_message_id, user_id
+    )
+    label = f"Обращение от {user.get('first_name','пользователь')} | ID: {user_id}"
+    if user.get("username"):
+        label += f" | @{user['username']}"
+    await send_text(ADMIN_ID, label)
+    await send_text(user_id, "Сообщение отправлено автору. Ответ придёт сюда.")
+
+async def create_donation_invoice(user_id: int, amount: int):
+    payload = "donate_" + secrets.token_urlsafe(18)
+    await DB.execute(
+        "INSERT INTO donation_intents(payload,user_id,amount) VALUES($1,$2,$3)",
+        payload, user_id, amount
+    )
+    await tg("sendInvoice", {
+        "chat_id": user_id,
+        "title": "Поддержка автора",
+        "description": "Добровольное пожертвование автору проекта «Секретарь».",
+        "payload": payload,
+        "provider_token": "",
+        "currency": "XTR",
+        "prices": [{"label": "Пожертвование", "amount": amount}]
+    })
+
+async def maybe_send_gift():
+    async with gift_lock:
+        row = await DB.fetchrow(
+            "SELECT donation_pool FROM users WHERE user_id=$1 FOR UPDATE", ADMIN_ID
+        )
+        pool = int(row["donation_pool"]) if row else 0
+        if pool < 15:
+            return
+        gifts_result = await tg("getAvailableGifts")
+        gifts = gifts_result.get("gifts", [])
+        available = [
+            gift for gift in gifts
+            if isinstance(gift.get("star_count"), int)
+            and gift["star_count"] >= 1
+            and gift["star_count"] <= pool
+            and (gift.get("remaining_count") is None or gift.get("remaining_count", 1) > 0)
+        ]
+        if not available:
+            log.info("Gift threshold reached, but no currently available gift fits the accumulated Stars.")
+            return
+        gift = min(available, key=lambda item: item["star_count"])
+        await tg("sendGift", {
+            "user_id": ADMIN_ID,
+            "gift_id": gift["id"],
+            "text": "Спасибо всем, кто поддержал автора проекта «Секретарь»!"
+        })
+        await DB.execute(
+            "UPDATE users SET donation_pool=GREATEST(donation_pool-$2,0) WHERE user_id=$1",
+            ADMIN_ID, int(gift["star_count"])
+        )
+        await DB.execute(
+            "INSERT INTO gifts_sent(gift_id,gift_cost,recipient_id) VALUES($1,$2,$3)",
+            gift["id"], int(gift["star_count"]), ADMIN_ID
+        )
+        log.info("Gift sent: %s (%s Stars)", gift["id"], gift["star_count"])
+
+async def handle_successful_payment(message: dict):
+    user = message["from"]
+    payment = message.get("successful_payment", {})
+    payload = payment.get("invoice_payload", "")
+    charge_id = payment.get("telegram_payment_charge_id", "")
+    amount = int(payment.get("total_amount", 0))
+    currency = payment.get("currency", "")
+    if currency != "XTR" or not charge_id or amount < 5:
+        log.warning("Ignored invalid payment update.")
+        return
+    async with DB.acquire() as conn:
+        async with conn.transaction():
+            intent = await conn.fetchrow(
+                "SELECT user_id,amount,paid FROM donation_intents WHERE payload=$1 FOR UPDATE", payload
+            )
+            if not intent or intent["user_id"] != user["id"] or intent["amount"] != amount or intent["paid"]:
+                log.warning("Payment did not match a pending donation intent.")
+                return
+            inserted = await conn.fetchrow(
+                """INSERT INTO payments(charge_id,user_id,amount,currency,payload)
+                   VALUES($1,$2,$3,$4,$5) ON CONFLICT(charge_id) DO NOTHING RETURNING charge_id""",
+                charge_id, user["id"], amount, currency, payload
+            )
+            if not inserted:
+                return
+            await conn.execute("UPDATE donation_intents SET paid=TRUE WHERE payload=$1", payload)
+            await conn.execute(
+                """UPDATE users SET total_donated=total_donated+$2,
+                   donation_pool=donation_pool+$2 WHERE user_id=$1""",
+                user["id"], amount
+            )
+    await send_text(user["id"], f"Спасибо за поддержку! Получено: {amount} ⭐")
+    try:
+        await maybe_send_gift()
+    except Exception:
+        log.exception("Automatic gift attempt failed; donation balance was kept.")
+
+async def handle_pre_checkout(query: dict):
+    payload = query.get("invoice_payload", "")
+    row = await DB.fetchrow(
+        "SELECT user_id,amount,paid FROM donation_intents WHERE payload=$1", payload
+    )
+    valid = (
+        row is not None
+        and row["user_id"] == query.get("from", {}).get("id")
+        and row["amount"] == query.get("total_amount")
+        and query.get("currency") == "XTR"
+        and not row["paid"]
+    )
+    data = {"pre_checkout_query_id": query["id"], "ok": bool(valid)}
+    if not valid:
+        data["error_message"] = "Не удалось проверить пожертвование. Создайте новый счёт."
+    await tg("answerPreCheckoutQuery", data)
+
+async def handle_callback(callback: dict):
+    user = callback["from"]
+    chat_id = callback["message"]["chat"]["id"]
+    data = callback.get("data", "")
+    await tg("answerCallbackQuery", {"callback_query_id": callback["id"]})
+    if data == "support":
+        await set_state(user["id"], "support")
+        await send_text(chat_id, "Напишите сообщение автору или отправьте фото/файл. Я передам его лично.")
+    elif data == "donate":
+        await set_state(user["id"], "amount")
+        await send_text(chat_id, "Введите сумму пожертвования в ⭐ (минимум 5). Например: 25")
+    elif data == "about":
+        await send_text(chat_id, "«Секретарь» — бот обратной связи и добровольной поддержки автора. Пожертвование не обязательно и не даёт игровых преимуществ.")
+    elif data == "menu":
+        await show_menu(chat_id)
+
+async def handle_admin_message(message: dict):
+    reply = message.get("reply_to_message")
+    if reply:
+        row = await DB.fetchrow(
+            "SELECT user_id FROM support_messages WHERE admin_message_id=$1",
+            reply["message_id"]
+        )
+        if row:
+            target = int(row["user_id"])
+            await send_text(target, "Ответ автора:")
+            await tg("copyMessage", {
+                "chat_id": target,
+                "from_chat_id": ADMIN_ID,
+                "message_id": message["message_id"]
+            })
+            await send_text(ADMIN_ID, "Ответ доставлен.")
+            return True
+    text = message.get("text", "")
+    if text in ("/admin", "/start"):
+        await send_text(ADMIN_ID, "Панель администратора:", {
+            "inline_keyboard": [
+                [{"text": "📊 Статистика", "callback_data": "admin_stats"}],
+                [{"text": "⭐ Пожертвования", "callback_data": "admin_donations"}],
+            ]
+        })
+        return True
+    if text == "/stats":
+        await admin_stats()
+        return True
+    if text == "/donations":
+        await admin_donations()
+        return True
+    return False
+
+async def admin_stats():
+    row = await DB.fetchrow("""
+        SELECT COUNT(*) AS users,
+               COALESCE(SUM(total_donated),0) AS donated,
+               COALESCE(SUM(donation_pool),0) AS pool
+        FROM users
+    """)
+    payments = await DB.fetchval("SELECT COUNT(*) FROM payments")
+    gifts = await DB.fetchval("SELECT COUNT(*) FROM gifts_sent")
+    await send_text(ADMIN_ID,
+        "📊 Статистика «Секретаря»\n"
+        f"Пользователей: {row['users']}\n"
+        f"Всего пожертвовано: {row['donated']} ⭐\n"
+        f"Накоплено на подарок: {row['pool']} ⭐\n"
+        f"Платежей: {payments}\n"
+        f"Отправлено подарков: {gifts}"
+    )
+
+async def admin_donations():
+    rows = await DB.fetch("""
+        SELECT p.user_id,p.amount,p.created_at,u.username
+        FROM payments p LEFT JOIN users u ON u.user_id=p.user_id
+        ORDER BY p.created_at DESC LIMIT 20
+    """)
+    if not rows:
+        await send_text(ADMIN_ID, "Пожертвований пока нет.")
+        return
+    lines = ["Последние пожертвования:"]
+    for r in rows:
+        who = f"@{r['username']}" if r["username"] else f"ID {r['user_id']}"
+        when = r["created_at"].astimezone(timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
+        lines.append(f"• {who} — {r['amount']} ⭐ — {when}")
+    await send_text(ADMIN_ID, "\n".join(lines))
+
+async def handle_message(message: dict):
+    user = message.get("from")
+    if not user or message["chat"]["type"] != "private":
+        return
+    user_id = user["id"]
+    await ensure_user(user)
+    text = message.get("text", "")
+    if user_id == ADMIN_ID:
+        if await handle_admin_message(message):
+            return
+        return
+    if text.startswith("/start"):
+        await set_state(user_id, "")
+        await show_menu(user_id)
+        return
+    state = await get_state(user_id)
+    if state == "amount":
+        try:
+            amount = int(text.strip())
+        except (ValueError, AttributeError):
+            await send_text(user_id, "Введите целое число ⭐. Минимум — 5.")
+            return
+        if amount < 5 or amount > 100000:
+            await send_text(user_id, "Сумма должна быть от 5 до 100 000 ⭐.")
+            return
+        await set_state(user_id, "")
+        await create_donation_invoice(user_id, amount)
+        return
+    if state == "support":
+        await forward_support(message)
+        await set_state(user_id, "")
+        return
+    if text in ("/menu", "Меню"):
+        await show_menu(user_id)
+    else:
+        await send_text(user_id, "Выберите действие в меню:", MAIN_MENU)
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global DB, HTTP
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL is not configured")
+    DB = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5, command_timeout=30)
+    HTTP = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25))
+    await init_db()
+    if BOT_TOKEN and PUBLIC_URL and WEBHOOK_SECRET:
+        await tg("setWebhook", {
+            "url": f"{PUBLIC_URL}/telegram/{WEBHOOK_SECRET}",
+            "secret_token": WEBHOOK_SECRET,
+            "allowed_updates": ["message", "callback_query", "pre_checkout_query"]
+        })
+        log.info("Telegram webhook configured.")
+    else:
+        log.warning("BOT_TOKEN or webhook settings missing; add the secret in Render Environment and redeploy.")
+    yield
+    await HTTP.close()
+    await DB.close()
+
+app = FastAPI(title="Sekretar Bot", lifespan=lifespan)
+
+@app.get("/")
+async def root():
+    return {"service": "sekretar-bot", "status": "ok"}
+
+@app.get("/health")
+async def health():
+    return {"status": "ok", "bot_configured": bool(BOT_TOKEN)}
+
+@app.post("/telegram/{path_secret}")
+async def telegram_webhook(request: Request, path_secret: str, x_telegram_bot_api_secret_token: str | None = Header(default=None)):
+    if not WEBHOOK_SECRET or not secrets.compare_digest(path_secret, WEBHOOK_SECRET):
+        raise HTTPException(status_code=404)
+    if not x_telegram_bot_api_secret_token or not secrets.compare_digest(x_telegram_bot_api_secret_token, WEBHOOK_SECRET):
+        raise HTTPException(status_code=403)
+    update = await request.json()
+    try:
+        if "pre_checkout_query" in update:
+            await handle_pre_checkout(update["pre_checkout_query"])
+        elif "callback_query" in update:
+            user = update["callback_query"]["from"]
+            await ensure_user(user)
+            data = update["callback_query"].get("data", "")
+            if data == "admin_stats" and user["id"] == ADMIN_ID:
+                await tg("answerCallbackQuery", {"callback_query_id": update["callback_query"]["id"]})
+                await admin_stats()
+            elif data == "admin_donations" and user["id"] == ADMIN_ID:
+                await tg("answerCallbackQuery", {"callback_query_id": update["callback_query"]["id"]})
+                await admin_donations()
+            else:
+                await handle_callback(update["callback_query"])
+        elif "message" in update:
+            message = update["message"]
+            if message.get("successful_payment"):
+                await handle_successful_payment(message)
+            else:
+                await handle_message(message)
+    except Exception:
+        log.exception("Failed to process Telegram update.")
+        # Return 200 to avoid endless retries for malformed or unsupported updates.
+    return JSONResponse({"ok": True})
