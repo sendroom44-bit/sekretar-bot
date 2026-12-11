@@ -65,7 +65,8 @@ class SQLiteConnection:
 
     async def execute(self, query, *args):
         cur = self.connection.execute(self._sql(query), args)
-        self.connection.commit()
+        if not self.connection.in_transaction:
+            self.connection.commit()
         return cur
 
     async def fetchrow(self, query, *args):
