@@ -64,6 +64,9 @@ class SQLiteConnection:
         return re.sub(r"\\$(\\d+)", "?", query)
 
     async def execute(self, query, *args):
+        if not args and query.count(";") > 1:
+            self.connection.executescript(self._sql(query))
+            return None
         cur = self.connection.execute(self._sql(query), args)
         if not self.connection.in_transaction:
             self.connection.commit()
@@ -381,7 +384,10 @@ async def admin_donations():
     lines = ["Последние пожертвования:"]
     for r in rows:
         who = f"@{r['username']}" if r["username"] else f"ID {r['user_id']}"
-        when = r["created_at"].astimezone(timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
+        created = r["created_at"]
+        if isinstance(created, str):
+            created = datetime.fromisoformat(created).replace(tzinfo=timezone.utc)
+        when = created.astimezone(timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
         lines.append(f"• {who} — {r['amount']} ⭐ — {when}")
     await send_text(ADMIN_ID, "\n".join(lines))
 
